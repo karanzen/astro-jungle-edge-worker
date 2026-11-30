@@ -28,12 +28,21 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const api = async (path, opts = {}, tries = 4) => {
   for (let i = 1; ; i++) {
     try {
-      const r = await fetch(ENDPOINT + path, { ...opts, headers: { 'Content-Type': 'application/json', 'X-AJE-Key': KEY, ...(opts.headers || {}) } });
-      if (!r.ok) { const body = (await r.text()).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').slice(0, 160); const e = new Error(`${path} -> HTTP ${r.status}: ${body}`); e.retry = r.status >= 500 || r.status === 429; throw e; }
-      return r.json();
+      const r = await fetch(ENDPOINT + path, { ...opts, headers: { 'Content-Type': 'application/json', 'Accept': 'application/json', 'User-Agent': 'AstroJungleEdgeWorker/0.6 (+https://edge.astrojungles.com)', 'X-AJE-Key': KEY, ...(opts.headers || {}) } });
+      const text = await r.text();
+      const isJson = /^\s*[\[{]/.test(text);
+      if (!r.ok || !isJson) {
+        // A bot-protection / WAF challenge page (Cloudflare, Imunify…) comes back as HTML, sometimes with HTTP 200.
+        const title = (text.match(/<title[^>]*>([^<]*)/i) || [])[1];
+        const body = (title ? `page "${title.trim()}"` : text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').slice(0, 160));
+        const e = new Error(`${path} -> HTTP ${r.status} (${r.headers.get('server') || 'server?'}): ${body}`);
+        e.retry = !isJson || r.status >= 500 || r.status === 429 || r.status === 403;
+        throw e;
+      }
+      return JSON.parse(text);
     } catch (e) {
       if (i >= tries || e.retry === false) throw e;
-      const wait = 15000 * i; console.log(`  ${path} failed (${e.message.slice(0, 120)}) — retrying in ${wait / 1000}s`); await sleep(wait);
+      const wait = Math.min(30000 * 2 ** (i - 1), 240000); console.log(`  ${path} failed (${e.message.slice(0, 160)}) — retrying in ${wait / 1000}s`); await sleep(wait);
     }
   }
 };
@@ -217,11 +226,18 @@ async function crawlListing(page, cfg, onProduct) {
   const ctx = await browser.newContext({ userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36', locale: 'en-KW' });
   await ctx.route('**/*', (route) => (/\.(png|jpe?g|gif|webp|svg|woff2?|ttf|mp4)(\?|$)/i.test(route.request().url()) ? route.abort() : route.continue()));
   let i = 0, total = 0, batch = [], failed = []; // failed: hand-linked pages whose price could not be read (server flags them for automation)
+  let nextFlushAt = 0; // after a failed flush, hold the batch and try again later instead of on every product
   const flush = async (final = false) => {
     if (!batch.length && !final) return;
+    if (!final && Date.now() < nextFlushAt) return;
     let res;
-    try { res = await api('/ingest', { method: 'POST', body: JSON.stringify({ products: batch, final, started, total, failed: final ? failed : undefined }) }); }
-    catch (e) { if (final) throw e; console.log(`  ingest still failing, keeping ${batch.length} products for the next flush: ${e.message.slice(0, 120)}`); return; }
+    try {
+      // a batch that piled up while ingest was unreachable goes in chunks of 200 so no single POST is too large
+      while (batch.length > 200) { const part = batch.slice(0, 200); const r = await api('/ingest', { method: 'POST', body: JSON.stringify({ products: part, final: false, started, total }) }, 3); total += r.upserted || 0; batch = batch.slice(200); }
+      res = await api('/ingest', { method: 'POST', body: JSON.stringify({ products: batch, final, started, total, failed: final ? failed : undefined }) }, final ? 8 : 3);
+    }
+    catch (e) { if (final) throw e; nextFlushAt = Date.now() + 10 * 60 * 1000; console.log(`  ingest still failing, keeping ${batch.length} products and retrying in 10 min: ${e.message.slice(0, 160)}`); return; }
+    nextFlushAt = 0;
     total += res.upserted || 0; batch = [];
     if (final) console.log(`Done. ${total} products recorded; ${res.matched ?? 0} matched to the client's catalogue.`);
   };
