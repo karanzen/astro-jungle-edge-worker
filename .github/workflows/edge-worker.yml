@@ -4,7 +4,7 @@
 name: Edge worker
 on:
   schedule:
-    - cron: '23 22 * * *'   # 01:23 Kuwait daily — off the hour (GitHub delays or drops on-the-hour schedules); before the 06:00 server run and 08:00 report
+    - cron: '23 20 * * *'   # 23:23 Kuwait daily — off the hour (GitHub delays or drops on-the-hour schedules) and early enough that Best (~3 h) finishes before the 09:00 Kuwait report
   workflow_dispatch:
 jobs:
   scrape:
